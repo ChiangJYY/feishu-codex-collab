@@ -1,0 +1,36 @@
+node_modules/
+coverage/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Private bot profiles and runtime state
+my-bot/
+bot-profile/
+.personal-setup-*/
+.local-audit/
+config.json
+local.env
+.env
+.env.*
+*.env
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*.zip
+
+# Common private exports and local deployment configuration
+.npmrc
+*.plist
+*.mobileprovision
+*.keystore
+*.jks
+*.bak
