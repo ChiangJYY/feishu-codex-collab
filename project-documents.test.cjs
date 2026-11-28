@@ -67,3 +67,15 @@ test('macOS built-in PDFKit reads the same text-layer fixture without Poppler', 
   const r=spawnSync(py,['-c',cmd,script],{input:syntheticPDF(),encoding:'utf8',timeout:15000});
   assert.equal(r.status,0);assert.equal(r.stdout,'Private PDF fixture');
 });
+
+test('native PDFKit reports physical count and per-page text when Poppler is unavailable',{skip:process.platform!=='darwin'},()=>{
+  const cmd=[
+    'import sys,runpy,json','from unittest.mock import patch','m=runpy.run_path(sys.argv[1])',
+    'with patch("shutil.which",return_value=None):',
+    ' print(json.dumps(m["pdf_evidence"](sys.stdin.buffer.read(),1000,False)))'
+  ].join('\n');
+  const r=spawnSync(py,['-c',cmd,script],{input:syntheticPDF(),encoding:'utf8',timeout:15000});
+  assert.equal(r.status,0);const evidence=JSON.parse(r.stdout);
+  assert.equal(evidence.pageCount,1);assert.deepEqual(evidence.pages.map(s=>s.trim()),['Private PDF fixture']);
+  assert.equal(evidence.complete,true);
+});

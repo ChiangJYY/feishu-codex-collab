@@ -135,7 +135,7 @@ test('single Feishu app: student mention -> owner private preview -> confirmed t
   await click('ou_ordinary_student',buttons(0)[0],sent[0].receipt);
   await click(teacher,buttons(0)[0],sent[0].receipt,'oc_allowed');
   await runtime.poll();assert.equal(published.length,0);
-  const [,edit]=buttons(0);
+  const edit=buttons(0).find(b=>b.action==='edit');
   await click(teacher,edit,sent[0].receipt);
   await runtime.poll();
   assert.equal(sent[1].msg_type,'text');
@@ -246,7 +246,7 @@ function accessFixture(override={},generate) {
   const person='ou_guest',tenant='external',cards=[],replies=[],seen=[],inputs=[];
   const singleGrant={openId:person,tenant,projects:['项目甲']};
   let grants=[singleGrant];
-  const cfg={...c,reviewerName:'审稿人',projectRoots:['/synthetic/项目甲','/synthetic/项目乙'],
+  const cfg={...c,groupShareProjects:['项目甲','项目乙'],reviewerName:'审稿人',projectRoots:['/synthetic/项目甲','/synthetic/项目乙'],
     contextFile:'/synthetic/private-excerpt',currentRequesterAccess:()=>({default:'none',owner:'all',grants}),
     observeRequester:(p,label)=>seen.push({...p,label}),requesterHint:()=> 'TESTONLY',...override};
   const channel={reviewPrivate:async (_,card)=>{
@@ -347,7 +347,7 @@ test('revoking and regranting the same project invalidates the older private car
 
 test('an unreadable live access store blocks drafting, approval and retries with no implicit default',async t=>{
   let broken=true;const read=()=>{if(broken)throw Error('unavailable');return {default:'none',owner:'all',grants:[]};};
-  const f=accessFixture({currentRequesterAccess:read});t.after(()=>f.stop());
+  const f=accessFixture({currentRequesterAccess:read,contextFile:''});t.after(()=>f.stop());
   f.ask('unavailable',teacher,c.ownerTenant);await assert.rejects(f.poll());assert.equal(f.cards.length,0);
   broken=false;await f.poll();assert.equal(f.cards.length,1);
   broken=true;assert.throws(()=>f.click('send'),/unavailable/);assert.equal(f.replies.length,0);
@@ -357,7 +357,7 @@ test('an unreadable live access store blocks drafting, approval and retries with
 test('policy is checked immediately before each Feishu publication retry, including after a lost receipt',async t=>{
   const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{DatabaseSync}=require('node:sqlite');
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'scope-retry-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const c2={...c,db:path.join(dir,'host'),workerDb:path.join(dir,'local'),projectRoots:['/synthetic/甲']};
+  const c2={...c,db:path.join(dir,'host'),workerDb:path.join(dir,'local'),groupShareProjects:['甲'],projectRoots:['/synthetic/甲']};
   let enable=true;const grant={openId:'ou_guest',tenant:'external',projects:['甲']};
   c2.currentRequesterAccess=()=>({default:'none',owner:'all',grants:enable?[grant]:[]});
   let preview,attempts=0;const rt=createTeacher(c2,{dm:async()=>{},

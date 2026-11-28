@@ -2,11 +2,13 @@
 
 const { createHash } = require('node:crypto');
 const path = require('node:path');
+const fs = require('node:fs');
 
 const sdkName = '@larksuiteoapi/node-sdk';
 const sdkVersion = '1.76.0';
-const actions = new Set(['send', 'edit', 'discard']);
+const actions = new Set(['send', 'edit', 'discard', 'details', 'research', 'choose', 'private_send', 'doc_preview', 'doc_confirm','supplement_request']);
 
+const researchActions=new Set(['research_view','research_pass','research_return','research_menu']);
 function loadSdk(root = process.env.LARK_SDK_ROOT) {
   const moduleName = root ? path.resolve(root) : sdkName;
   const pkg = require(path.join(moduleName, 'package.json'));
@@ -23,11 +25,21 @@ function nonempty(value) {
 function normalizeMessage(data) {
   const { sender, message } = data;
   // App messages, including posts authored by this app, cannot start another task.
-  if (sender?.sender_type !== 'user' || message?.message_type !== 'text') return null;
+  if (sender?.sender_type !== 'user' || !['text','file'].includes(message?.message_type)) return null;
   if (!nonempty(sender.sender_id?.open_id) || !nonempty(message.message_id) || !nonempty(message.chat_id)) return null;
   if (!['p2p', 'group'].includes(message.chat_type)) return null;
-  let rawText;
-  try { rawText = JSON.parse(message.content).text; } catch { return null; }
+  let content;
+  try { content = JSON.parse(message.content); } catch { return null; }
+  const thread = {};
+  if (nonempty(message.root_id)) thread.rootId = message.root_id;
+  if (nonempty(message.parent_id)) thread.parentId = message.parent_id;
+  if (message.message_type === 'file') {
+    if (!nonempty(content?.file_key) || !nonempty(content.file_name)) return null;
+    return {id:message.message_id, chat:message.chat_id, chatType:message.chat_type, user:sender.sender_id.open_id,
+      tenant:sender.tenant_key ?? '', senderType:'user', text:'', rawText:'', ...thread,
+      attachment:{key:content.file_key, name:content.file_name}};
+  }
+  const rawText = content?.text;
   if (!nonempty(rawText)) return null;
   const mentions = (message.mentions ?? []).map(mention => ({
     key: mention.key, id: mention.id?.open_id, name: mention.name,
@@ -46,7 +58,7 @@ function normalizeMessage(data) {
   return {
     user: sender.sender_id.open_id, chat: message.chat_id, chatType: message.chat_type,
     id: message.message_id, text, rawText, mentions, senderType: 'user',
-    tenant: sender.tenant_key ?? ''
+    tenant: sender.tenant_key ?? '', ...thread
   };
 }
 
@@ -56,11 +68,14 @@ function normalizeAction(data) {
   // User, tenant, card ID, and chat must come from the authenticated event,
   // never from the callback's developer-defined value.
   if (!nonempty(operator?.open_id) || !nonempty(context?.open_chat_id) || !nonempty(context.open_message_id)) return null;
-  if (action?.tag !== 'button' || value?.scope !== 'codex-collab' || !actions.has(value.action)) return null;
+  if (action?.tag !== 'button' || !value) return null;
+  const research=value.scope==='research';
+  if(research ? !researchActions.has(value.action) : value.scope!=='codex-collab' || !actions.has(value.action))return null;
+  if(research && value.item!==undefined && (!Number.isSafeInteger(value.item) || value.item<0 || value.item>200))return null;
   if (!nonempty(value.id) || !Number.isSafeInteger(value.version) || value.version <= 0) return null;
   return {
     user: operator.open_id, tenant: operator.tenant_key ?? '', chat: context.open_chat_id,
-    message: context.open_message_id, action: value.action, id: value.id, version: value.version
+    message: context.open_message_id, action: value.action, id: value.id, version: value.version, ...(research?{scope:'research',item:value.item}: {})
   };
 }
 
@@ -68,7 +83,7 @@ function plain(content) {
   return { tag: 'plain_text', content };
 }
 
-function reviewCard({ id, version, group, question, body, authorization, title = '请确认发到群里的回复', sendLabel = '发送到主群' }) {
+function reviewCard({ id, version, group, question, body, authorization, actions:controls, title = '请确认发到群里的回复', sendLabel = '发送到主群' }) {
   if (!nonempty(id) || !Number.isSafeInteger(version) || version <= 0 ||
       ![group, question, body, title, sendLabel].every(nonempty)) {
     throw new Error('确认卡需要草稿编号、版本、目标群、原问题和完整正文。');
@@ -87,12 +102,27 @@ function reviewCard({ id, version, group, question, body, authorization, title =
       paragraph(`目标群　${group}\n版本　${version}\n编号　${id}`),
       ...(authorization ? [paragraph(authorization)] : []),
       paragraph(`原问题\n${question}`), paragraph('待发送正文'), paragraph(body),
-      button('send', sendLabel, 'primary'), button('edit', '继续修改', 'default'),
-      button('discard', '放弃', 'default')
+      ...(controls ?? [{action:'send',label:sendLabel},{action:'edit',label:'继续修改'},{action:'discard',label:'放弃'}]).map((control,i) => {
+        if (!actions.has(control.action) || !nonempty(control.label)) throw Error('未知卡片操作');
+        return button(control.action,control.label,i===0?'primary':'default');
+      })
     ] }
   };
   // Fail closed; do not truncate the preview of what will be published.
   if (Buffer.byteLength(JSON.stringify(card)) > 30000) throw new Error('草稿超过飞书卡片长度，请缩短后重新预览。');
+  return card;
+}
+
+function researchCard({id,version,title,body,actions:controls}) {
+  if(![id,title,body].every(nonempty) || !Number.isSafeInteger(version) || version<1 || !Array.isArray(controls))throw Error('科研卡片缺少编号、版本或正文。');
+  const elements=[{tag:'div',text:plain(body)}];
+  for(const {action,label,item} of controls) {
+    if(!researchActions.has(action) || !nonempty(label))throw Error('科研卡片操作无效。');
+    elements.push({tag:'button',text:plain(label),type:'default',
+      behaviors:[{type:'callback',value:{scope:'research',action,id,version,item}}]});
+  }
+  const card={schema:'2.0',config:{enable_forward:false},header:{template:'blue',title:plain(title)},body:{elements}};
+  if(Buffer.byteLength(JSON.stringify(card))>30000)throw Error('该卡过长，请分项查看。');
   return card;
 }
 
@@ -102,7 +132,14 @@ function dedupeId(value) {
   return { uuid: Buffer.byteLength(value) <= 50 ? value : createHash('sha256').update(value).digest('hex').slice(0, 48) };
 }
 
+function messageLocation(data) {
+  if(!/^oc_[a-zA-Z0-9_-]+$/.test(data?.chat_id||''))return;
+  const query=new URLSearchParams({openChatId:data.chat_id});
+  if(/^\d+$/.test(String(data.message_position ?? '')))query.set('position',String(data.message_position));
+  return 'https://applink.feishu.cn/client/chat/open?'+query;
+}
 function transport(client) {
+  let guideKey;
   async function send(call, privateReceipt = false) {
     let result;
     try {
@@ -136,8 +173,45 @@ function transport(client) {
       if (info?.code !== 0 || !nonempty(info.bot?.open_id)) throw new Error('飞书机器人身份回执缺少 open_id。');
       return info.bot.open_id;
     },
+    async sendGuide(user,uuid) {
+      if(!guideKey){
+        const local=path.join(__dirname,'docs','飞书科研协作使用手册.pdf');
+        const file=fs.existsSync(local)?local:path.join(__dirname,'guide.pdf');
+        guideKey=client.im.file.create({data:{file_type:'pdf',file_name:'飞书科研协作使用手册.pdf',file:fs.createReadStream(file)}})
+          .then(result=>{if(!nonempty(result?.file_key))throw Error('手册未取得飞书文件编号');return result.file_key;})
+          .catch(error=>{guideKey=undefined;throw error;});
+      }
+      return create('open_id',user,'file',{file_key:await guideKey},uuid);
+    },
+    async messageLocation(messageId) {
+      const result=await client.im.message.get({path:{message_id:messageId}});
+      const item=result?.data?.items?.find(item=>item.message_id===messageId);
+      if(result.code!==0 || !item)throw Error('暂时无法读取原帖位置。');
+      return messageLocation(item);
+    },
+    async fileStream(messageId, key) {
+      const resource = await client.im.messageResource.get({path:{message_id:messageId,file_key:key},params:{type:'file'}});
+      return resource.getReadableStream();
+    },
+    async appendProjectRecord({documentId,text,token}) {
+      const result = await client.docx.documentBlockChildren.create({
+        path:{document_id:documentId,block_id:documentId},
+        params:{document_revision_id:-1,client_token:token},
+        data:{index:-1,children:[{block_type:2,text:{elements:[{text_run:{content:text}}]}}]}
+      });
+      const blockId=result?.data?.children?.[0]?.block_id;
+      if (result?.code!==0 || !nonempty(blockId)) throw Error('写入项目文档未取得段落回执，请核对文档权限。');
+      return {blockId};
+    },
+    async readProjectRecord({documentId,blockId}) {
+      const result=await client.docx.documentBlock.get({path:{document_id:documentId,block_id:blockId}});
+      const elements=result?.data?.block?.text?.elements;
+      if (result?.code!==0 || !Array.isArray(elements)) throw Error('项目文档段落暂未能回读。');
+      return {text:elements.map(element=>element.text_run?.content || '').join('')};
+    },
     dm: (openId, text, uuid) => create('open_id', openId, 'text', { text }, uuid),
     post: (chat, text, uuid) => create('chat_id', chat, 'text', { text }, uuid),
+    researchCard: (openId, spec, uuid) => create('open_id',openId,'interactive',researchCard(spec),uuid,true),
     review: (openId, draft, uuid) => create('open_id', openId, 'interactive', reviewCard(draft), uuid),
     reviewPrivate: (openId, draft, uuid) => create('open_id', openId, 'interactive', reviewCard(draft), uuid, true),
     reply: (messageId, text, uuid) => send(() => client.im.message.reply({

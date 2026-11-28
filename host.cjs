@@ -29,6 +29,14 @@ class Host {
     if (!this.db.prepare('PRAGMA table_info(topics)').all().some(f=>f.name==='requesterTenant')) {
       this.db.exec("ALTER TABLE topics ADD COLUMN requesterTenant TEXT NOT NULL DEFAULT ''");
     }
+    for (const [table,column,decl] of [
+      ['topics','threadRoot',"TEXT NOT NULL DEFAULT ''"],['topics','corrects',"TEXT NOT NULL DEFAULT ''"],
+      ['jobs','destination',"TEXT NOT NULL DEFAULT 'group'"]
+    ]) {
+      if (!this.db.prepare('PRAGMA table_info('+table+')').all().some(field=>field.name===column)) {
+        this.db.exec('ALTER TABLE '+table+' ADD COLUMN '+column+' '+decl);
+      }
+    }
   }
   tx(fn) {
     this.db.exec('BEGIN IMMEDIATE');
@@ -55,7 +63,61 @@ class Host {
     this.tx(()=>{
       const id = key('topic',m.id).slice(0,16);
       const inserted = this.db.prepare("INSERT OR IGNORE INTO topics(id,origin,owner,requesterTenant,participants,question,groupId,groupName,status) VALUES(?,?,?,?,?,?,?,?,'active')").run(id,m.id,m.user,m.tenant || '',JSON.stringify(aliases),question,this.c.groupId,this.c.groupName).changes;
-      if (inserted) this.activate(this.topic(id),m.id);
+      if (inserted) {
+        const previous = m.parentId && this.published(m.parentId);
+        const root = m.rootId || previous?.threadRoot || previous?.root || m.parentId || m.id;
+        this.db.prepare('UPDATE topics SET threadRoot=? WHERE id=?').run(root,id);
+        this.activate(this.topic(id),m.id);
+      }
+    });
+  }
+  jobInfo(id) {
+    return this.db.prepare(`SELECT j.id,j.state,j.sent,j.version,j.body,j.destination,t.id AS topicId,t.question,t.root,
+      t.threadRoot,t.corrects,t.owner AS requesterOpenId,t.requesterTenant,t.groupId FROM jobs j
+      JOIN topics t ON t.id=j.topic WHERE j.id=? OR j.sent=? ORDER BY j.rowid DESC LIMIT 1`).get(id,id);
+  }
+  published(id) {
+    const job=this.jobInfo(id);
+    return job?.state==='published' && job.sent ? job : undefined;
+  }
+  threadContext(id, canRecall) {
+    const job=this.jobInfo(id);
+    if (!job?.threadRoot || job.threadRoot===job.root || job.corrects) return [];
+    const rows=this.db.prepare(`SELECT j.id FROM jobs j JOIN topics t ON t.id=j.topic
+      WHERE (t.threadRoot=? OR t.root=?) AND t.groupId=? AND j.state='published' AND j.destination='group'
+      AND t.rowid < (SELECT rowid FROM topics WHERE id=?) ORDER BY t.rowid DESC LIMIT 3`)
+      .all(job.threadRoot,job.threadRoot,job.groupId,job.topicId);
+    const asker={openId:job.requesterOpenId,tenant:job.requesterTenant};
+    return rows.reverse().map(row=>this.published(row.id)).filter(previous=>previous && canRecall(previous,asker))
+      .map(previous=>({question:previous.question.slice(0,650),body:previous.body.slice(0,1100)}));
+  }
+  discussionHistory(event,verifiedProject,requestedProject) {
+    if(event.chatType!=='group' || event.chat!==this.c.groupId)return;
+    const parent=event.parentId && this.published(event.parentId);
+    const root=event.rootId || parent?.threadRoot || parent?.root || event.parentId;
+    if(!root)return;
+    const rows=this.db.prepare(`SELECT j.id FROM jobs j JOIN topics t ON t.id=j.topic
+      WHERE t.groupId=? AND (t.root=? OR t.threadRoot=?) AND j.state='published' AND j.destination='group'
+      ORDER BY t.rowid DESC LIMIT 4`).all(event.chat,root,root);
+    const principal={openId:event.user,tenant:event.tenant};
+    const available=rows.reverse().map(row=>this.published(row.id)).filter(Boolean)
+      .map(job=>({job,project:verifiedProject(job,principal)})).filter(pair=>pair.project);
+    const projects=new Set(available.map(pair=>pair.project));
+    const project=requestedProject || (projects.size===1 ? [...projects][0] : undefined);
+    const text=available.filter(pair=>pair.project===project).map(({job})=>job.question.slice(0,500)+'\n'+job.body.slice(0,750)).join('\n\n');
+    return text ? {text,root,project} : undefined;
+  }
+  beginCorrection({jobId,eventId,question},reviewer) {
+    const old=this.published(jobId);
+    if (!old || !old.requesterOpenId || !old.requesterTenant || !validText(question,1800)) throw Error('找不到可更正的已发答复，或更正内容过长');
+    return this.tx(()=>{
+      const origin='correction:'+eventId, id=key('topic',origin).slice(0,16);
+      const added=this.db.prepare(`INSERT OR IGNORE INTO topics
+        (id,origin,owner,requesterTenant,participants,question,groupId,groupName,status,threadRoot,corrects)
+        VALUES(?,?,?,?,?,?,?,?,'active',?,?)`).run(id,origin,old.requesterOpenId,old.requesterTenant,
+          JSON.stringify([reviewer]),question,old.groupId,this.c.groupName,old.threadRoot || old.root,old.id);
+      if (added.changes) this.activate(this.topic(id),old.root);
+      return this.db.prepare('SELECT id FROM jobs WHERE topic=?').get(id).id;
     });
   }
   async onMessage(m) {
@@ -101,7 +163,7 @@ class Host {
   list(alias) {
     return this.db.prepare("SELECT j.id,t.groupName AS 'group',t.question FROM jobs j JOIN topics t ON t.id=j.topic WHERE j.alias=? AND j.state='open' ORDER BY j.rowid").all(alias);
   }
-  decide(alias,id,action,data) {
+  decide(alias,id,action,data,local=false) {
     const j = this.db.prepare('SELECT * FROM jobs WHERE id=? AND alias=?').get(id,alias);
     if (!j) throw problem(404,'unknown job');
     if (action==='discard') {
@@ -110,11 +172,17 @@ class Host {
       return {status:'discarded'};
     }
     if (!Number.isSafeInteger(data?.version) || data.version<1 || !validText(data?.body,3500)) throw problem(400,'invalid approval');
+    const destination=data.destination ?? 'group';
+    if (!['group','requester'].includes(destination) || (destination==='requester' && !local)) throw problem(400,'invalid destination');
+    const original=this.jobInfo(id);
+    if (original.corrects && this.published(original.corrects)?.destination==='requester' && destination!=='requester') {
+      throw problem(409,'原答复为私聊，更正也须私发');
+    }
     if (j.state !== 'open') {
-      if (j.version === data.version && j.body === data.body) return {status:j.state};
+      if (j.version === data.version && j.body === data.body && j.destination===destination) return {status:j.state};
       throw problem(409,'conflicting approval');
     }
-    this.db.prepare("UPDATE jobs SET state='approved',version=?,body=? WHERE id=?").run(data.version,data.body,id);
+    this.db.prepare("UPDATE jobs SET state='approved',version=?,body=?,destination=? WHERE id=?").run(data.version,data.body,destination,id);
     return {status:'approved'};
   }
   // Feishu deduplicates a send UUID for one hour. Stop automatic replay well before that.
@@ -156,14 +224,23 @@ class Host {
       await this.deliver('job',j.id,async()=>{
         const fresh = this.db.prepare("SELECT * FROM jobs WHERE id=? AND state='approved'").get(j.id);
         if (!fresh) return;
-        if (this.allowPublish && !this.allowPublish(fresh)) {
+        const info=this.jobInfo(j.id);
+        const route=this.publicationRoute?.(fresh);
+        const invalidRoute=this.publicationRoute && (!route || (fresh.destination==='requester'
+          ? route.kind!=='private' || !info.requesterTenant || route.openId!==info.requesterOpenId
+          : route.kind!=='group'));
+        if (invalidRoute || (this.allowPublish && !this.allowPublish(fresh))) {
           // A previous attempt without a receipt could have reached Feishu.
           // Do not publish another version until delivery has been reconciled.
           this.db.prepare("UPDATE jobs SET state=? WHERE id=? AND state='approved'").run(fresh.attempted===null?'open':'check_delivery',fresh.id);
           return;
         }
         if (!this.canRetry('jobs','state',fresh)) return;
-        const receipt = await this.channel.reply(j.root,fresh.alias+'已确认\n'+fresh.body,key('publish',fresh.id,fresh.version));
+        const text=(info.corrects?'更正先前答复（'+info.corrects+'）\n':'')+fresh.alias+'已确认\n'+fresh.body;
+        const uuid=key('publish',fresh.id,fresh.version);
+        const receipt = fresh.destination==='requester'
+          ? await this.channel.dm(info.requesterOpenId,text,uuid)
+          : await this.channel.reply((info.corrects && this.published(info.corrects)?.sent) || j.root,text,uuid);
         if (!receipt) throw Error('missing message receipt');
         this.db.prepare("UPDATE jobs SET state='published',sent=? WHERE id=?").run(receipt,j.id);
       });

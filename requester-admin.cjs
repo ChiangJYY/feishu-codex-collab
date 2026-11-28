@@ -45,6 +45,26 @@ function openRequesterAdmin(config,file,ownerTenant,{importStatic=false}={}) {
       db.exec('COMMIT');
     }catch(e){db.exec('ROLLBACK');throw e;}
   } catch(e) {db.close();throw e;}
+  db.exec('CREATE TABLE IF NOT EXISTS project_aliases(binding TEXT PRIMARY KEY,display TEXT NOT NULL)');
+  const rootKey=r=>JSON.stringify([r.name,path.resolve(r.path),r.identity ?? 'fixed']);
+  const aliasRow=db.prepare('SELECT display FROM project_aliases WHERE binding=?');
+  function displayName(r, roots) {
+    const alias=aliasRow.get(rootKey(r))?.display;
+    if(!alias)return r.name;
+    const label=r.name+'（'+alias+'）';
+    // A newly discovered real directory may take this label. Its canonical name wins.
+    return (Array.isArray(roots)?roots:projectRoots()).some(other=>other.name===label) ? r.name : label;
+  }
+  function setAlias(name,label){
+    if(typeof label!=='string'||label.length>40||!labelOK(label)||/[|（）]/u.test(label)) throw Error('显示名最多 40 字，不能含分隔符');
+    return transaction(()=>{
+      const roots=projectRoots(), r=roots.find(r=>r.name===name);if(!r)throw Error('项目不存在');
+      if(label && roots.some(other=>other.name!==name && displayName(other)===name+'（'+label+'）')) throw Error('显示名冲突');
+      if(label)db.prepare('INSERT OR REPLACE INTO project_aliases VALUES(?,?)').run(rootKey(r),label);
+      else db.prepare('DELETE FROM project_aliases WHERE binding=?').run(rootKey(r));
+      bump();
+    });
+  }
   const getPerson=db.prepare('SELECT * FROM people WHERE open_id=? AND tenant=?');
   const bump=()=>db.prepare('UPDATE meta SET revision=revision+1 WHERE id=1').run();
   function transaction(fn){db.exec('BEGIN IMMEDIATE');try{const out=fn();db.exec('COMMIT');return out;}catch(e){db.exec('ROLLBACK');throw e;}}
@@ -89,8 +109,8 @@ function openRequesterAdmin(config,file,ownerTenant,{importStatic=false}={}) {
     return {projectRoots:roots,requesterAccess:policy(roots)};
   }
   function view(roots=projectRoots()){
-    const tenant=actualTenant(),names=roots.map(r=>r.name);
-    return {revision:revision(roots),default:'none',projects:names,requesters:db.prepare('SELECT * FROM people ORDER BY rowid').all().map(r=>({id:r.id,label:r.label,hint:hint(r.id),projects:isOwner(r,tenant)?names:granted(r,roots),owner:isOwner(r,tenant)}))};
+    const tenant=actualTenant(),names=roots.map(r=>displayName(r,roots)),labels=new Map(roots.map(r=>[r.name,displayName(r,roots)]));
+    return {revision:revision(roots),default:'none',projects:names,requesters:db.prepare('SELECT * FROM people ORDER BY rowid').all().map(r=>({id:r.id,label:r.label,hint:hint(r.id),projects:isOwner(r,tenant)?names:granted(r,roots).map(name=>labels.get(name)),owner:isOwner(r,tenant)}))};
   }
   function apply(body){
     if(!body || typeof body.requesterId!=='string' || typeof body.revision!=='string' || !Array.isArray(body.projects) || new Set(body.projects).size!==body.projects.length || (body.label!==undefined && !labelOK(body.label)))throw adminProblem(400,'项目或提问人参数无效');
@@ -98,7 +118,7 @@ function openRequesterAdmin(config,file,ownerTenant,{importStatic=false}={}) {
     return transaction(()=>{
       const roots=projectRoots();
       if(revision(roots)!==body.revision)throw adminProblem(409,'列表已经变化，请刷新后重选');
-      const selected=roots.filter(root=>body.projects.includes(root.name));
+      const selected=roots.filter(root=>body.projects.includes(displayName(root,roots)));
       if(selected.length!==body.projects.length)throw adminProblem(400,'项目或提问人参数无效');
       const row=db.prepare('SELECT * FROM people WHERE id=?').get(body.requesterId);
       if(!row)throw adminProblem(404,'提问人不存在');if(isOwner(row,tenant))throw adminProblem(403,'本人资料范围由机器人本机设置');
@@ -114,7 +134,23 @@ function openRequesterAdmin(config,file,ownerTenant,{importStatic=false}={}) {
   }
   const tenant=actualTenant();if(tenant)observe({openId:config.ownerOpenId,tenant},'',false);
   const selfHint=p=>{const r=getPerson.get(p.openId,p.tenant);return r?.seen_in_group?hint(r.id):'';};
-  return {observe,policy,catalog,view,apply,selfHint,epoch:p=>getPerson.get(p.openId,p.tenant)?.epoch??0,hint:p=>{const r=getPerson.get(p.openId,p.tenant);return r?hint(r.id):'';},close:()=>db.close()};
+  function resolveHint(code) {
+    if (!/^[0-9a-f]{4}-[0-9a-f]{4}$/iu.test(code)) return;
+    const short=code.replace('-','').toLowerCase();
+    const row=db.prepare('SELECT * FROM people WHERE substr(id,1,8)=? AND seen_in_group=1').get(short);
+    if(row)return {openId:row.open_id,tenant:row.tenant,id:row.id};
+  }
+  function addGrant(code,name) {
+    const member=resolveHint(code);
+    if(!member)throw Error('未找到这个核验码');
+    const roots=projectRoots(),root=roots.find(r=>r.name===name),snapshot=view(roots);
+    if(!root)throw Error('未找到项目，请按项目列表的目录名填写');
+    const row=snapshot.requesters.find(r=>r.id===member.id);
+    const projects=[...new Set([...row.projects,displayName(root)])];
+    apply({requesterId:row.id,projects,revision:snapshot.revision});
+    return displayName(root);
+  }
+  return {observe,policy,catalog,view,apply,selfHint,resolveHint,addGrant,setAlias,displayName,epoch:p=>getPerson.get(p.openId,p.tenant)?.epoch??0,hint:p=>{const r=getPerson.get(p.openId,p.tenant);return r?hint(r.id):'';},close:()=>db.close()};
 }
 function openProfileRequesterAdmin(config,stateDir,options) {
   const ownerTenant=()=>{
@@ -142,6 +178,8 @@ function attachRequesterAdmin(config,stateDir) {
   config.currentRequesterAccess=store.policy;config.observeRequester=store.observe;config.requesterHint=store.hint;config.requesterEpoch=store.epoch;
   if(config.projectDiscoveryRoots)config.currentProjectCatalog=store.catalog;
   config.requesterSelfHint=store.selfHint;
+  config.resolveMember=store.resolveHint;config.addProjectGrant=store.addGrant;
+  config.setProjectAlias=store.setAlias;config.projectDisplayName=store.displayName;
   if(local)return {start(){},stop(){store.close();}};
   const abort=new AbortController();let running;
   async function call(route,body){

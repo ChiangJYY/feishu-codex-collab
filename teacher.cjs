@@ -5,6 +5,9 @@ const { DatabaseSync } = require('node:sqlite');
 const { createHash } = require('node:crypto');
 const {Host,createRelay} = require('./host.cjs');
 const {workerStore} = require('./worker.cjs');
+const {projectCollaboration}=require('./project-collaboration.cjs');
+const {createFileInbox}=require('./collaboration-files.cjs');
+const {createResearch}=require('./research.cjs');
 
 function validReviewerName(name) {
   return typeof name === 'string' && name.trim() === name &&
@@ -42,7 +45,12 @@ function createTeacher(config, chat, botId, generate) {
     fs.chmodSync(config.db,0o600);
   }
   const host = new Host({...config, organizers:[config.ownerOpenId],workers:[]}, chat);
-  let worker, reviewer;
+  let worker, reviewer, research, settings, inbox;
+  const pending=new Set();
+  function track(operation){
+    if (!operation || typeof operation.then!=='function')return operation;
+    pending.add(operation);operation.then(()=>pending.delete(operation),()=>pending.delete(operation));return operation;
+  }
   try {
     host.db.exec('CREATE TABLE IF NOT EXISTS teacher_binding(id INTEGER PRIMARY KEY CHECK(id=1),identity TEXT NOT NULL)');
     host.db.exec('CREATE TABLE IF NOT EXISTS private_code_requests(event TEXT PRIMARY KEY)');
@@ -58,16 +66,42 @@ function createTeacher(config, chat, botId, generate) {
     // new questions; outstanding jobs keep the signature they started with.
     const previousNames = host.db.prepare("SELECT DISTINCT alias FROM jobs WHERE state='open' AND alias!=?").all(reviewer);
     const names = [reviewer, ...previousNames.map(row => row.alias)];
-    worker = workerStore({...config, db:config.workerDb, hubUrl:'teacher:' + config.groupId}, {
-      chat, generate, localRequester:true, hub:async (url, payload) => {
+    settings=projectCollaboration(config,host.db);
+    inbox=createFileInbox(config,host.db,chat,settings);
+    worker = workerStore({...config,
+      currentGroupShareProjects:settings.sharing,currentProjectDocument:settings.document,currentProjectDocumentUrl:settings.documentUrl, db:config.workerDb, hubUrl:'teacher:' + config.groupId}, {
+      chat, generate, localRequester:true,
+      deliveryStatus:id=>host.jobInfo(id),
+      correctionContext:id=>{
+        const previous=host.jobInfo(id)?.corrects;
+        if(!previous)return;
+        const original=host.published(previous);
+        if(!original || !worker.canCorrect(original))return null;
+        const draft=worker.draftContext(previous);
+        return {id:original.id,version:original.version,question:original.question,body:original.body,
+          destination:original.destination,projects:draft.projects,privateContext:!!draft.privateContext};
+      },
+      threadContext:id=>host.threadContext(id,(job,principal)=>worker.canRecall(job,principal)),
+      hub:async (url, payload) => {
         if (url==='/v1/jobs' && payload===undefined) return {jobs:names.flatMap(name => host.listLocal(name))};
         const match = /^\/v1\/jobs\/([\da-f-]{36})\/(approve|discard)$/.exec(url);
         if (!match || !payload) throw Error('未知的本地审稿操作');
         const original = host.db.prepare('SELECT alias FROM jobs WHERE id=?').get(match[1]);
-        return host.decide(original?.alias ?? reviewer,match[1],match[2],payload);
+        return host.decide(original?.alias ?? reviewer,match[1],match[2],payload,true);
       }
     });
-    host.allowPublish = job => worker.canPublish(job);
+    host.publicationRoute=job=>worker.publicationRoute(job);
+    research=createResearch(config,{db:host.db,chat,scope:settings.scope,resolveMember:settings.resolveMember,
+      published:id=>{const job=host.published(id);return job && worker.canCorrect(job)?job:undefined;},
+      beginCorrection:spec=>{if(!worker.canCorrect(host.published(spec.jobId)))throw Error('原答复授权已变化，请重新核对依据。');
+        return host.beginCorrection(spec,reviewer);},
+      queueRecord:spec=>worker.queueRecord(spec),
+      discussionHistory:(m,project)=>host.discussionHistory(m,(job,p)=>{
+        if(!worker.canRecall(job,p))return;
+        const names=worker.draftContext(job.id)?.projects;
+        return names?.length===1 ? names[0] : undefined;
+      },project),
+      draftContext:id=>worker.draftContext(id),evidenceReceived:input=>worker.evidenceReceived(input)});
   } catch (error) {host.db.close();throw error;}
   let stopped=false, sync;
   async function poll() {
@@ -75,41 +109,82 @@ function createTeacher(config, chat, botId, generate) {
     sync=(async()=>{
       await worker.poll();
       if (!stopped) await host.flush();
+      if (!stopped) await research.poll();
     })();
     try {await sync;} finally {sync=undefined;}
   }
-  return {
-    onMessage(m) {
-      if (stopped || m.senderType !== 'user' || !m.user || m.user === botId || !m.id) return;
-      if (m.chatType === 'p2p') {
-        if (m.text?.trim()!=='核验码' || !config.requesterSelfHint) return worker.onMessage(m);
-        if (!m.chat || !m.tenant) return;
-        const hint=config.requesterSelfHint({openId:m.user,tenant:m.tenant});
-        const key=createHash('sha256').update(JSON.stringify(['self-code',config.feishu.appId,m.tenant,m.user,m.id])).digest('hex').slice(0,40);
-        // Make each incoming message at most one reply even across restarts
-        // or lost API receipts. A new explicit request has a different key.
-        if (!host.db.prepare('INSERT OR IGNORE INTO private_code_requests(event) VALUES(?)').run(key).changes) return;
-        return chat.dm(m.user,hint ? '你的核验码是 '+hint : '请先在目标群中 @ 本机器人并发送「登记 你的称呼」，再回到这里发送「核验码」。',key);
+  function sendOnce(m,kind,body,deliver=uuid=>chat.dm(m.user,body,uuid)) {
+    const uuid=createHash('sha256').update(JSON.stringify([kind,config.feishu.appId,m.tenant,m.user,m.id])).digest('hex').slice(0,40);
+    if(host.db.prepare('SELECT 1 FROM private_code_requests WHERE event=?').get(uuid))return;
+    // Persist intent before the network call; a known failure may be retried with the same UUID.
+    host.db.prepare('INSERT INTO private_code_requests(event) VALUES(?)').run(uuid);
+    return Promise.resolve().then(()=>deliver(uuid)).catch(error=>{
+      host.db.prepare('DELETE FROM private_code_requests WHERE event=?').run(uuid);
+      throw error;
+    });
+  }
+  function handleMessage(m) {
+    if (stopped || m.senderType !== 'user' || !m.user || m.user === botId || !m.id) return;
+    const principal={openId:m.user,tenant:m.tenant};
+    const group=m.chatType==='group' && m.chat===config.groupId;
+    if (!group && m.chatType!=='p2p')return;
+    const question=group?groupQuestion(m,botId):m.text?.trim();
+    if (group){
+      if(!question || question==='核验码')return;
+      if(/^\/管理(?:\s|$)/u.test(question))return sendOnce(m,'private-admin','项目管理请在审核人本人与机器人的私聊中操作。');
+      const registration=/^登记(?:\s+(.+))?$/u.exec(question);
+      const label=registration?.[1]?.trim();
+      if(m.tenant)settings.register(principal,validReviewerName(label)?label:undefined);
+      if(registration)return m.tenant && sendOnce(m,'registration',settings.memberInfo(principal));
+    } else {
+      if (!m.chat || !m.tenant)return;
+      if (m.attachment)return inbox.receive(m).then(body=>sendOnce(m,'file',body));
+      if(question==='核验码'){
+        const hint=settings.hint(principal);
+        return sendOnce(m,'self-code',hint?'你的核验码是 '+hint:'请先在目标群中 @ 本机器人并发送「登记 你的称呼」，再回到这里发送「核验码」。');
       }
-      if (m.chatType !== 'group' || m.chat !== config.groupId) return;
-      const question = groupQuestion(m,botId);
-      if (question==='核验码') return;
-      if (question) {
-        const registration=/^登记(?:\s+(.+))?$/u.exec(question);
-        const label=registration?.[1]?.trim();
-        if (m.tenant && config.observeRequester) {
-          config.observeRequester({openId:m.user,tenant:m.tenant},validReviewerName(label)?label:undefined);
+      const locate=/^原帖\s+([a-zA-Z0-9_-]+)$/u.exec(question);
+      if(locate && settings.owner(principal)){
+        const info=host.jobInfo(locate[1]);
+        if(!info?.root)return sendOnce(m,'locate','找不到这条群提问，请从「我的待办」复制编号。');
+        return Promise.resolve().then(()=>chat.messageLocation(info.root)).catch(()=>undefined).then(link=>
+          sendOnce(m,'locate',(link || 'https://applink.feishu.cn/client/chat/open?openChatId='+encodeURIComponent(info.groupId))+'\n原问题：'+info.question.slice(0,750)));
+      }
+      if(question==='我的项目' || question==='登记状态')return sendOnce(m,'status',settings.memberInfo(principal));
+      if(question?.startsWith('交文件 '))return sendOnce(m,'plan',inbox.plan(m,question.slice(4).trim()));
+      if(/^\/管理(?:\s|$)/u.test(question)){
+        if(!settings.owner(principal))return sendOnce(m,'admin-denied','只有绑定的审核人可以管理项目。');
+        let result=host.db.prepare('SELECT response FROM collaboration_commands WHERE event=?').get(m.id);
+        if(!result){
+          host.db.prepare('INSERT INTO collaboration_commands(event) VALUES(?)').run(m.id);
+          let response;
+          try{response=settings.manage(question);}catch(error){response=error.message;}
+          host.db.prepare('UPDATE collaboration_commands SET response=? WHERE event=?').run(response,m.id);
+          result={response};
         }
-        if (registration) return;
-        host.openGroupQuestion(m,[reviewer],question);
+        return sendOnce(m,'admin',result.response || '此操作已受理，请查看项目列表核对。');
       }
-    },
+    }
+    if(question==='使用手册' || question==='使用指南'){
+      return sendOnce(m,'guide','',async uuid=>{
+        try{return await chat.sendGuide(m.user,uuid);}catch{
+          return chat.dm(m.user,settings.help+'\n暂时无法发送 PDF。可在安装包 docs 目录打开手册，或发送「/科研」使用私聊菜单。','fallback-'+uuid);
+        }
+      });
+    }
+    if(question==='帮助' || question==='/帮助')return sendOnce(m,'help',settings.help);
+    if(m.tenant && (research.isCommand(question || '') || (!group && question?.startsWith('退回原因 '))))return research.onMessage(m,question);
+    if(!group)return worker.onMessage(m);
+    if(question)host.openGroupQuestion(m,[reviewer],question);
+  }
+  return {
+    onMessage(m){return track(handleMessage(m));},
     ownerTenant() { return config.ownerTenant; },
-    onAction(e) { return stopped ? '服务已暂停' : worker.onAction(e); },
+    onAction(e) { return stopped ? '服务已暂停' : track(e.scope==='research'?research.onAction(e):worker.onAction(e)); },
     poll,
     async stop() {
       if (stopped) return;
-      stopped=true; await worker.stop();
+      stopped=true; await Promise.allSettled([...pending]); await worker.stop();
       try {await sync;} finally {host.db.close();}
     }
   };

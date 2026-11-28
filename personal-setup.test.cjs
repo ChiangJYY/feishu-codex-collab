@@ -112,7 +112,7 @@ test('standalone permissions serve the real asker, confirmed scopes, and safe de
     await fs.writeFile(path.join(dir,'config.json'),JSON.stringify(config));
     const liveConfig={...config,db:':memory:',workerDb:':memory:'};
     const admin=attachRequesterAdmin(liveConfig,dir);
-    const chat={reviewPrivate:async()=>({chat:'oc_private',id:'om_draft'})};
+    const chat={dm:async()=>'om_registered',reviewPrivate:async()=>({chat:'oc_private',id:'om_draft'})};
     const teacher=createTeacher(liveConfig,chat,sampleBot,async()=> '合成正文');
     try{
       const p={openId:'ou_other',tenant:'org2'};

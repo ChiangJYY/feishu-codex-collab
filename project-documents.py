@@ -2,6 +2,7 @@
 """Extract bounded text from a project document received on standard input."""
 import argparse
 import io
+import json
 import os
 import posixpath
 import re
@@ -282,7 +283,7 @@ def reader_limits():
         resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
 
 
-def run_reader(command, stdin, limit):
+def run_reader(command, stdin, limit, trim=True):
     with tempfile.TemporaryFile() as output:
         try:
             result = subprocess.run(command, input=stdin, stdout=output, stderr=subprocess.DEVNULL,
@@ -292,7 +293,8 @@ def run_reader(command, stdin, limit):
         if result.returncode:
             return ""
         output.seek(0)
-        return output.read(4*limit).decode("utf-8", errors="ignore")[:limit].strip()
+        value = output.read(4*limit).decode("utf-8", errors="ignore")[:limit]
+        return value.strip() if trim else value
 
 
 def pdf(data, limit):
@@ -316,17 +318,70 @@ def pdf(data, limit):
     return ""
 
 
+def pdf_evidence(data, limit, metadata_only):
+    if b"%PDF-" not in data[:1024]:
+        raise ValueError()
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / "evidence.pdf"
+        source.write_bytes(data)
+        # The file contains only the already-opened authorized snapshot.
+        info = shutil.which("pdfinfo")
+        if info:
+            report = run_reader([info, str(source)], b"", 20000)
+            count = re.search(r"^Pages:\s*([1-9][0-9]{0,6})\s*$", report, re.M)
+            if re.search(r"^Encrypted:\s+yes\b", report, re.M | re.I):
+                raise ValueError()
+            if count:
+                total = int(count[1])
+                pages = []
+                complete = False
+                reader = shutil.which("pdftotext")
+                if reader and not metadata_only:
+                    last = min(total, MAX_PAGES)
+                    raw = run_reader([reader, "-f", "1", "-l", str(last), "-enc", "UTF-8", str(source), "-"],
+                                     b"", limit+1, trim=False)
+                    parts = raw[:limit].split("\f")
+                    complete = total <= MAX_PAGES and len(raw) <= limit and len(parts) > last
+                    pages = [s.strip() for s in parts[:last]]
+                return {"pageCount":total, "pages":pages, "complete":complete}
+        if sys.platform == "darwin" and os.access("/usr/bin/osascript", os.X_OK):
+            script = r"""
+ObjC.import('Foundation'); ObjC.import('PDFKit');
+function run(args) {
+  var d=$.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(args[0]));
+  if (!d || d.isNil() || d.isLocked || d.pageCount < 1) return '';
+  var left=Number(args[1]), pages=[], n=Number(d.pageCount), complete=(n<=40 && args[2]!=='count');
+  if (args[2]!=='count') for (var i=0;i<Math.min(n,40);i++) {
+    var s=d.pageAtIndex(i).string, value=s && !s.isNil() ? ObjC.unwrap(s) : '';
+    if (value.length>left) complete=false;
+    pages.push(value.slice(0,left)); left-=Math.min(value.length,left);
+    if (!left && i+1<n) { complete=false; break; }
+  }
+  return JSON.stringify({pageCount:n,pages:pages,complete:complete});
+}"""
+            text = run_reader(["/usr/bin/osascript", "-l", "JavaScript", "-", str(source), str(limit),
+                               "count" if metadata_only else "text"], script.encode(), limit*6+1000)
+            if text:
+                return json.loads(text)
+    raise ValueError()
+
+
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--stdin-ext", choices=("docx","pptx","xlsx","pdf"), required=True)
     cli.add_argument("--max-chars", type=int, default=4000)
+    cli.add_argument("--evidence", choices=("text","count"))
     args = cli.parse_args()
     if not 1 <= args.max_chars <= MAX_CHARS:
         return 2
-    data = sys.stdin.buffer.read(MAX_INPUT + 1)
-    if not data or len(data) > MAX_INPUT:
+    bound = 64 * 1024 * 1024 if args.evidence and args.stdin_ext == "pdf" else MAX_INPUT
+    data = sys.stdin.buffer.read(bound + 1)
+    if not data or len(data) > bound:
         return 2
     try:
+        if args.evidence and args.stdin_ext == "pdf":
+            print(json.dumps(pdf_evidence(data,args.max_chars,args.evidence=="count"),ensure_ascii=False))
+            return 0
         text = pdf(data,args.max_chars) if args.stdin_ext == "pdf" else office(data,args.stdin_ext,args.max_chars)
     except (ValueError, OSError, KeyError, RuntimeError, struct.error, zlib.error, zipfile.BadZipFile, expat.ExpatError, EOFError):
         return 2

@@ -4,6 +4,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const {execFile,spawn} = require('node:child_process');
 const {performance} = require('node:perf_hooks');
+const {createHash}=require('node:crypto');
 
 const LIMIT = {entries:18000,dirs:500,perDir:650,depth:7,textFiles:300,textBytes:12*1024*1024,
   textFileBytes:128*1024,docFiles:6,docBytes:36*1024*1024,docFileBytes:12*1024*1024,
@@ -90,18 +91,45 @@ async function matchesDiscoveredRoot(root) {
   const stat=await fsp.lstat(root.base,{bigint:true});
   return stat.isDirectory() && require('./project-discovery.cjs').directoryIdentity(stat)===root.identity;
 }
+function fileVersion(stat) {
+  return 'v1-'+createHash('sha256').update([stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join('/')).digest('hex');
+}
+function validRoot(folder,label) {
+  return typeof folder==='string' && path.isAbsolute(folder) && typeof label==='string' && allowedPart(label) &&
+    allowedPart(path.basename(folder)) && !folder.split(path.sep).filter(Boolean).some(part=>part.startsWith('.')||
+      sensitiveName.test(part)||sensitivePath.test(part)||/^(?:codexs|keychains?|rollouts?|sessions?|conversations?|chatlogs?|credentials?|secrets?)$/iu.test(part));
+}
+async function exactItem(config,project,rel) {
+  const specs=config.projectRoots || [];
+  const found=specs.filter(s=>(typeof s==='string'?path.basename(s):s.name)===project);
+  if(found.length!==1||typeof rel!=='string'||!rel||rel.length>280||path.isAbsolute(rel)||rel.includes('\\')||
+     rel.split('/').some(part=>!allowedPart(part)||part.includes(':')||part==='..')||!supported(path.basename(rel)))return;
+  const spec=found[0],folder=typeof spec==='string'?spec:spec.path;
+  if(!validRoot(folder,project))return;
+  const st=await fsp.lstat(folder);if(!st.isDirectory()||st.isSymbolicLink())return;
+  const base=await fsp.realpath(folder),denied=await deniedPaths(config.deniedSubroots);
+  if(denied.has(pathKey(base))||denied.has(pathKey(folder)))return;
+  const root={name:project,base,identity:spec.identity,barriers:[...denied].filter(b=>isWithin(b,pathKey(base))),privateFiles:await deniedPaths(config.deniedFiles)};
+  if(blocked(root,path.join(base,rel))||!await matchesDiscoveredRoot(root))return;
+  return {root,rel,ext:supported(path.basename(rel))};
+}
 async function secureOpen(item) {
   const abs=path.join(item.root.base,item.rel);
   if (blocked(item.root,abs) || !isWithin(abs,item.root.base) || await fsp.realpath(abs)!==abs || !await matchesDiscoveredRoot(item.root)) return;
   const file=await fsp.open(abs,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0)|(fs.constants.O_NONBLOCK||0));
   try {
-    const st=await file.stat(), actual=await fsp.realpath(abs);
-    const live=await fsp.lstat(abs);
-    if (actual!==abs || blocked(item.root,actual) || !isWithin(actual,item.root.base) || !st.isFile() || st.ino!==live.ino || st.dev!==live.dev || st.nlink!==1 || !await matchesDiscoveredRoot(item.root)) {
+    const st=await file.stat({bigint:true}), actual=await fsp.realpath(abs);
+    const live=await fsp.lstat(abs,{bigint:true});
+    if (actual!==abs || blocked(item.root,actual) || !isWithin(actual,item.root.base) || !st.isFile() || st.ino!==live.ino || st.dev!==live.dev || st.nlink!==1n || !await matchesDiscoveredRoot(item.root)) {
       await file.close();return;
     }
-    return {file,size:st.size};
+    return {file,size:Number(st.size),version:fileVersion(st)};
   } catch(e) {await file.close();throw e;}
+}
+async function stillCurrent(item,opened) {
+  const next=await secureOpen(item);
+  if(!next)return false;
+  try {return opened.version===next.version;}finally{await next.file.close();}
 }
 async function extractFile(handle,ext,python,millis) {
   if(millis<150)return '';
@@ -125,7 +153,8 @@ function bestExcerpt(text,words) {
     const s=lexical(text.slice(i,i+width),words);
     if(s>best){best=s;offset=i;}
   }
-  return {score:best,text:text.slice(offset,offset+width).trim()};
+  const excerpt=text.slice(offset,offset+width),first=1+(text.slice(0,offset).match(/\n/g)||[]).length;
+  return {score:best,text:excerpt.trim(),first,last:first+(excerpt.trimEnd().match(/\n/g)||[]).length};
 }
 function candidateOrder(roots,documents) {
   // Take high-ranking candidates from each project before its second tier.
@@ -166,6 +195,12 @@ function namedFiles(query,roots) {
 
 async function scan(config,query) {
   const start=performance.now(), words=terms(query), result={sources:[],projects:[],scanned:{entries:0,dirs:0,textFiles:0,textBytes:0,docFiles:0,docBytes:0},partial:false};
+  const diagnostics={projects:result.projects,skipped:[],budget:{...LIMIT,pdfFactFileBytes:64*1024*1024,pdfFactBytes:96*1024*1024,pdfFactFiles:3}};
+  result.diagnostics=diagnostics;
+  function skip(item,reason){
+    result.partial=true;
+    if(diagnostics.skipped.length<18)diagnostics.skipped.push({project:item.root.name,path:item.rel,reason});
+  }
   const totals=result.scanned,roots=[],seen=new Set();
   const overview=/(?:项目|课题|工作区|projects?).{0,12}(?:列出|哪些|清单|概览|总览|一览|汇总|列表)|(?:全部|所有|哪些|列出|概览|总览|汇总|清单|list).{0,12}(?:项目|课题|工作区|projects?)/iu.test(query);
   const barriers=await deniedPaths(config.deniedSubroots);
@@ -174,8 +209,7 @@ async function scan(config,query) {
   if(!Array.isArray(specs))throw Error('projectRoots 需要项目目录数组');
   for(const spec of specs){
     const folder=typeof spec==='string'?spec:spec?.path, label=typeof spec==='string'?path.basename(spec):spec?.name;
-    if(typeof folder!=='string'||!path.isAbsolute(folder)||typeof label!=='string'||!allowedPart(label)||
-       !allowedPart(path.basename(folder)) || folder.split(path.sep).filter(Boolean).some(part=>part.startsWith('.')||sensitiveName.test(part)||sensitivePath.test(part)||/^(?:codexs|keychains?|rollouts?|sessions?|conversations?|chatlogs?|credentials?|secrets?|\.ssh)$/iu.test(part))) {
+    if(!validRoot(folder,label)) {
       result.partial=true;continue;
     }
     try {
@@ -221,17 +255,77 @@ async function scan(config,query) {
     }
   }
   if(roots.some(r=>r.dirs.length))result.partial=true;
-  const hits=[];
+  const hits=[],verifiedPdfs=new Set();
+  const pageQuery=/(?:多少|几|總共|总共|实际|一共|總|总).{0,6}[页頁]|[页頁][数數]|how many pages|page\s*count|number of pages/iu.test(query);
+  if(pageQuery){
+    const cover=/cover[\s._-]*letter|封面信|投稿信/iu,supp=/supplement|appendix|附件|补充材料/iu;
+    const reply=/回复信|response[\s._-]*letter/iu,main=/正文|主文|主稿|原稿|论文|manuscript|main paper/iu;
+    // The worker appends earlier questions after the current request. Its first sentence determines document type.
+    const head=query.split(/[?？\n]/u)[0],focus=[cover,supp,reply,main].some(re=>re.test(head))?head:query;
+    const omitCover=/(?:不(?:含|包括|计)|除去|排除|excluding|except|without)\s*(?:the\s+)?(?:封面信|投稿信|cover[\s._-]*letter)/iu.test(focus);
+    const coverRequested=cover.test(focus)&&!omitCover;
+    const combined=coverRequested&&main.test(focus)&&/分别|各(?:自|有|多少|几)|和|与|及|以及|、|\b(?:both|each|and)\b/iu.test(focus);
+    const kind=combined?'both':coverRequested?'cover':supp.test(focus)?'supplement':reply.test(focus)?'reply':'main';
+    const matchesKind=file=>{
+      const name=path.basename(file);
+      if(kind==='cover')return cover.test(name);
+      if(kind==='supplement')return supp.test(name);
+      if(kind==='reply')return reply.test(name);
+      return (kind==='both'||!cover.test(name))&&!supp.test(name)&&!reply.test(name);
+    };
+    const labels=[...query.toLowerCase().matchAll(/[a-z][a-z0-9_-]{1,}/gu)].map(m=>m[0]).filter(s=>
+      !/^(?:pdf|file|the|this|that|what|about|is|of|are|in|for|has|have|does|how|many|pages?|count|number|actual|submitted|submission|paper|manuscript|cover|letter|cover_letter|both|each|without|excluding|except|supplement(?:ary)?|appendix|main|please|tell|me|total|and|with|can|you|check|it)$/u.test(s));
+    const likely=candidateOrder(roots,true).filter(f=>f.ext==='pdf'&&matchesKind(f.rel)&&
+      (f.explicit||!labels.length||labels.some(s=>normalized(f.rel+' '+f.root.name).includes(s))));
+    const rank=f=>(f.explicit?1000:0)+lexical(path.basename(f.rel),words)*3+
+      Number(kind==='main'&&/main|manuscript|正文|投稿稿|论文/iu.test(path.basename(f.rel)))*10+f.pathScore;
+    likely.sort((a,b)=>rank(b)-rank(a));
+    if(combined){
+      const representative=[likely.find(f=>!cover.test(path.basename(f.rel))),likely.find(f=>cover.test(path.basename(f.rel)))].filter(Boolean);
+      likely.splice(0,likely.length,...representative,...likely.filter(f=>!representative.includes(f)));
+    }
+    // A count is attached to an individual file. Multiple plausible manuscripts stay distinct.
+    const countLimit=diagnostics.budget.pdfFactFiles;
+    let bytes=0;
+    for(const item of likely.slice(0,countLimit)){
+      if(performance.now()-start>LIMIT.scanMs-400)break;
+      let opened;
+      try {
+        opened=await secureOpen(item);if(!opened)continue;
+        if(opened.size>diagnostics.budget.pdfFactFileBytes||bytes+opened.size>diagnostics.budget.pdfFactBytes){skip(item,'PDF 属性读取超出字节预算');continue;}
+        bytes+=opened.size;
+        const doc=await require('./manuscript-evidence.cjs').readSnapshot(config,item,opened,{countOnly:true,
+          deadline:Date.now()+Math.min(8000,LIMIT.scanMs-(performance.now()-start))});
+        const count=doc.facts.pageCount;
+        hits.push({score:2000+rank(item),project:item.root.name,path:item.rel,version:opened.version,
+          facts:doc.facts,locator:'PDF 文档属性（第 1–'+count+' 页）',text:'这份 PDF 原文件共 '+count+' 页。',explicit:item.explicit});
+        verifiedPdfs.add(item);
+      }catch{if(opened)skip(item,'PDF 属性读取失败或超出时间预算');}finally{if(opened)await opened.file.close();}
+    }
+    if(likely.length>countLimit){result.partial=true;diagnostics.candidateLimitReached=true;}
+    diagnostics.pdfCandidates=hits.map(({project,path,version})=>({project,path,version}));
+    diagnostics.ambiguous=hits.length>1;
+  }
   async function inspect(item,document){
+    if(verifiedPdfs.has(item))return;
     let opened;try{
       opened=await secureOpen(item);if(!opened||opened.size<=0)return;
       const {file,size}=opened;
-      let text;
+      let text,pdfSnippet;
       if(document){
-        if(size>LIMIT.docFileBytes||totals.docBytes+size>LIMIT.docBytes){result.partial=true;return;}
+        if(size>LIMIT.docFileBytes||totals.docBytes+size>LIMIT.docBytes){skip(item,size>LIMIT.docFileBytes?'超出单文件正文提取预算':'本轮文档总字节预算已满');return;}
         totals.docFiles++;totals.docBytes+=size;
-        text=await extractFile(file,item.ext,config.projectPython||(process.platform==='darwin'?'/usr/bin/python3':'python3'),LIMIT.scanMs-(performance.now()-start));
-        if(!text){result.partial=true;return;}
+        if(item.ext==='pdf'){
+          const doc=await require('./manuscript-evidence.cjs').readSnapshot(config,item,opened,{
+            deadline:Date.now()+Math.min(5000,LIMIT.scanMs-(performance.now()-start))});
+          for(const part of doc.parts){
+            const candidate=bestExcerpt(part.text,words);
+            if(candidate.text&&(!pdfSnippet||candidate.score>pdfSnippet.score))pdfSnippet={...candidate,page:part.page};
+          }
+          if(!doc.complete)result.partial=true;
+          text=pdfSnippet?.text;
+        }else text=await extractFile(file,item.ext,config.projectPython||(process.platform==='darwin'?'/usr/bin/python3':'python3'),LIMIT.scanMs-(performance.now()-start));
+        if(!text){skip(item,'正文提取未返回可读文字');return;}
       }else{
         const n=Math.min(size,LIMIT.textFileBytes,LIMIT.textBytes-totals.textBytes);
         if(n<1){result.partial=true;return;}
@@ -244,11 +338,13 @@ async function scan(config,query) {
         try{text=new TextDecoder('utf-8',{fatal:true}).decode(raw,{stream:n<size});}catch{return;}
       }
       if(!text||secretText.test(text))return;
-      const snippet=bestExcerpt(text,words);
+      const snippet=pdfSnippet||bestExcerpt(text,words);
       if(!snippet.text)return;
       const score=item.pathScore*2+snippet.score+
         Math.min(14,item.root.score)*1.7+Number(Boolean(item.rootReadme&&item.root.exact))*6+(overview&&preferred.test(item.rel)?4:0);
-      if(score>0)hits.push({score,project:item.root.name,path:item.rel,text:snippet.text,explicit:item.explicit,rootScore:item.root.score});
+      const locator=(snippet.page?'第 '+snippet.page+' 页，':'')+(document?'提取文本第 ':'第 ')+snippet.first+'–'+snippet.last+' 行';
+      if(score>0&&await stillCurrent(item,opened))hits.push({score,project:item.root.name,path:item.rel,text:snippet.text,
+        version:opened.version,locator,explicit:item.explicit,rootScore:item.root.score});
     } catch{result.partial=true;}finally{if(opened)await opened.file.close();}
   }
   for(const document of [false,true]){
@@ -260,7 +356,7 @@ async function scan(config,query) {
         (document&&(totals.docFiles>=LIMIT.docFiles||totals.docBytes>=LIMIT.docBytes)))break;
       count++;await inspect(item,document);
     }
-    if(count<list.length)result.partial=true;
+    if(count<list.length){result.partial=true;diagnostics.candidateLimitReached=true;}
   }
   hits.sort((a,b)=>b.score-a.score);
   const selected=hits.filter(h=>h.explicit).slice(0,LIMIT.sources);
@@ -272,25 +368,25 @@ async function scan(config,query) {
     if(selected.length>=LIMIT.sources)break;
     if(!selected.includes(hit))selected.push(hit);
   }
-  result.sources=selected.map(({project,path:rel,text},i)=>({ref:'P'+(i+1),project,path:rel,text}));
+  result.sources=selected.map(({project,path:rel,text,version,locator,facts},i)=>({ref:'P'+(i+1),project,path:rel,text,version,locator,...(facts?{facts}:{})}));
   result.overview=overview;
   return result;
 }
 function searchProjects(config,query,signal) {
-  if(!config.projectRoots?.length)return Promise.resolve({projects:[],sources:[],partial:false,scanned:{}});
+  if(!config.projectRoots?.length)return Promise.resolve({projects:[],sources:[],partial:false,scanned:{},diagnostics:{projects:[],skipped:[],budget:LIMIT}});
   const input=JSON.stringify({config:{projectRoots:config.projectRoots,projectPython:config.projectPython,deniedSubroots:config.deniedSubroots,deniedFiles:config.deniedFiles},query:query.slice(0,2400)});
   if(Buffer.byteLength(input)>128*1024)return Promise.reject(Error('项目登记清单超出容量'));
   return new Promise((resolve,reject)=>{
     const child=execFile(process.execPath,[__filename],{timeout:LIMIT.hardMs,killSignal:'SIGKILL',signal,maxBuffer:192*1024,
       env:{PATH:'/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin',LANG:'en_US.UTF-8'}},(err,out)=>{
       if(signal?.aborted)return reject(signal.reason||Error('已停止检索'));
-      if(err)return resolve({projects:[],sources:[],partial:true,scanned:{},unavailable:true});
+      if(err)return resolve({projects:[],sources:[],partial:true,scanned:{},unavailable:true,diagnostics:{projects:[],skipped:[],budget:LIMIT}});
       try{resolve(JSON.parse(out));}catch{reject(Error('项目检索结果无效'));}
     });
     child.stdin.on('error',()=>{});child.stdin.end(input);
   });
 }
-module.exports={searchProjects,allowedPart};
+module.exports={searchProjects,allowedPart,exactItem,secureOpen,stillCurrent,secretText,terms,lexical};
 if(require.main===module){
   const {config,query}=JSON.parse(fs.readFileSync(0,'utf8'));
   scan(config,query).then(x=>process.stdout.write(JSON.stringify(x))).catch(()=>{process.exitCode=1;});
