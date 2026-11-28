@@ -165,10 +165,14 @@ function createTeacher(config, chat, botId, generate) {
         return sendOnce(m,'admin',result.response || '此操作已受理，请查看项目列表核对。');
       }
     }
-    if(question==='使用手册' || question==='使用指南'){
+    const manual=/^(?:手册|使用手册|使用指南)(?:\s+(\d{1,2}))?$/u.exec(question || '');
+    if(manual && (manual[1] || question==='手册')){
+      return sendOnce(m,'manual',require('./participant-guide.cjs').guidePage(Number(manual[1])));
+    }
+    if(manual){
       return sendOnce(m,'guide','',async uuid=>{
         try{return await chat.sendGuide(m.user,uuid);}catch{
-          return chat.dm(m.user,settings.help+'\n暂时无法发送 PDF。可在安装包 docs 目录打开手册，或发送「/科研」使用私聊菜单。','fallback-'+uuid);
+          return chat.dm(m.user,'PDF 暂时无法发送，可以直接读文字版。\n\n'+require('./participant-guide.cjs').guidePage(),'fallback-'+uuid);
         }
       });
     }

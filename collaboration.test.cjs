@@ -127,3 +127,11 @@ test('a correction keeps its original requester and posts against the confirmed 
   f.click(correction,'send');await f.teacher.poll();
   assert.equal(f.answers.length,2);assert.equal(f.answers[1].root,'om_reply1');assert.match(f.answers[1].body,/更正先前答复/);
 });
+
+test('a member can read the same guide in Feishu when the app cannot send files',async t=>{
+  const f=await fixture(t);
+  await f.dm(f.member,'使用手册');assert.match(f.dms.at(-1).text,/手册 1/);
+  await f.dm(f.member,'手册 2');assert.match(f.dms.at(-1).text,/复审/);
+  const {guidePage}=require('./participant-guide.cjs');
+  for(let i=1;i<=7;i++)assert.ok(Buffer.byteLength(guidePage(i))<16000);
+});
