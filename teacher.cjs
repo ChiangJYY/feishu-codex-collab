@@ -45,7 +45,7 @@ function createTeacher(config, chat, botId, generate) {
     fs.chmodSync(config.db,0o600);
   }
   const host = new Host({...config, organizers:[config.ownerOpenId],workers:[]}, chat);
-  let worker, reviewer, research, settings, inbox;
+  let worker, reviewer, research, settings, inbox, tasks;
   const pending=new Set();
   function track(operation){
     if (!operation || typeof operation.then!=='function')return operation;
@@ -59,6 +59,7 @@ function createTeacher(config, chat, botId, generate) {
     if (host.db.prepare('SELECT identity FROM teacher_binding WHERE id=1').get().identity !== binding) {
       throw Error('该讨论数据库已绑定其他群或账号');
     }
+    if (config.ownerExecutionProjects?.length) tasks=require('./owner-tasks.cjs').ownerTasks(config,host.db,chat);
     reviewer = config.reviewerName ??
       host.db.prepare('SELECT alias FROM jobs ORDER BY rowid DESC LIMIT 1').get()?.alias ?? '本人';
     host.c.workers = [{alias:reviewer}];
@@ -105,6 +106,7 @@ function createTeacher(config, chat, botId, generate) {
   } catch (error) {host.db.close();throw error;}
   let stopped=false, sync;
   async function poll() {
+    if (!stopped && tasks) void tasks.poll()?.catch(()=>console.error('本人项目任务的回执将在下轮重试。'));
     if (stopped || sync) return sync;
     sync=(async()=>{
       await worker.poll();
@@ -131,6 +133,7 @@ function createTeacher(config, chat, botId, generate) {
     const question=group?groupQuestion(m,botId):m.text?.trim();
     if (group){
       if(!question || question==='核验码')return;
+      if(tasks?.enqueue(m,question))return;
       if(/^\/管理(?:\s|$)/u.test(question))return sendOnce(m,'private-admin','项目管理请在审核人本人与机器人的私聊中操作。');
       const registration=/^登记(?:\s+(.+))?$/u.exec(question);
       const label=registration?.[1]?.trim();
@@ -188,7 +191,8 @@ function createTeacher(config, chat, botId, generate) {
     poll,
     async stop() {
       if (stopped) return;
-      stopped=true; await Promise.allSettled([...pending]); await worker.stop();
+      stopped=true; await Promise.allSettled([...pending]);
+      await Promise.all([worker.stop(),tasks?.stop()]);
       try {await sync;} finally {host.db.close();}
     }
   };

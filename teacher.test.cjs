@@ -8,6 +8,22 @@ const teacher='ou_teacher', bot='ou_robot', app='cli_0123456789abcdef';
 const c={role:'teacher',reviewerName:'审核员',feishu:{appId:app},ownerOpenId:teacher,ownerTenant:'tn_teacher',groupId:'oc_allowed',
   groupName:'示例协作群',db:':memory:',workerDb:':memory:'};
 const mention={key:'@_user_1',id:bot,name:'示例协作机器人'};
+test('the group execution entry accepts only an actual mention from the paired owner in the bound group',async t=>{
+  const replies=[];
+  const config={...c,projectRoots:[{name:'示例',path:__dirname}],ownerExecutionProjects:['示例']};
+  const rt=createTeacher(config,{async dm(user,text){replies.push([user,text]);}},bot);
+  t.after(()=>rt.stop());
+  const event={id:'owner-command',user:teacher,tenant:c.ownerTenant,senderType:'user',
+    chatType:'group',chat:c.groupId,rawText:'@_user_1 /执行',mentions:[mention]};
+  for (const patch of [{user:'ou_other'},{tenant:'tn_other'},{chat:'oc_other'},{mentions:[]}]) {
+    rt.onMessage({...event,...patch});
+    await rt.poll();
+  }
+  assert.deepEqual(replies,[]);
+  rt.onMessage(event);
+  await rt.poll();
+  assert.equal(replies.length,1);assert.equal(replies[0][0],teacher);assert.match(replies[0][1],/用法/);
+});
 test('pair-in-dm binds the registered owner from a private authenticated event once and restores after restart',async t=>{
   const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'teacher-pair-'));
